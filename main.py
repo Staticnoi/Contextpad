@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
+import logging
+import os
 import re
 import sys
 import time
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QFont, QKeySequence, QPainter, QPixmap, QTextCharFormat, QTextCursor
+from PySide6.QtCore import QAbstractNativeEventFilter, QEvent, QObject, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPixmap, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -32,6 +35,7 @@ from PySide6.QtWidgets import (
     QKeySequenceEdit,
     QSizePolicy,
     QSlider,
+    QSystemTrayIcon,
     QTabBar,
     QTextEdit,
     QTreeWidget,
@@ -41,126 +45,167 @@ from PySide6.QtWidgets import (
 )
 
 from app_detector import ActiveAppDetector
+from context_dialogs import ProjectContextDialog, ProjectDashboardDialog, SearchDialog
 from storage import COLOR_NAMES, NoteStore
 
 
 APP_NAME = "ContextPad"
 APP_VERSION = "1.0.0"
+APP_ICON_FILENAME = "NotesIcon.ico"
+APP_USER_MODEL_ID = "ContextPad.ContextPad"
+WM_HOTKEY = 0x0312
+MOD_NOREPEAT = 0x4000
+LOGGER = logging.getLogger(APP_NAME)
 
 
-INFO_TEXT = """ContextPad usage
+def bundled_resource_path(filename: str) -> Path:
+    """Return a resource path that works in source and PyInstaller one-file builds."""
+    base_path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base_path / filename
 
-ContextPad keeps notes locally and can switch notes based on the app you are using.
 
-Basic workflow
-- Use Global Notes for general items such as Today, Ideas, and Urgent.
-- Use App Notes for notes tied to an application such as VSCode, Chrome, Blender, or a game.
-- Use Add to create a global note, app note, app sub-note, custom section, or section note.
-- Current Active Window adds the currently detected app.
-- App From Open Windows lists open app windows and supports a custom app name.
-- Hover over a note or custom section and use the pencil button to rename it.
-- Clearing the name in that rename dialog deletes the item after confirmation.
-- Global Notes and App Notes section headers are fixed and cannot be deleted.
+def set_windows_app_user_model_id() -> None:
+    """Give Windows a stable identity for taskbar grouping and icon handling."""
+    if sys.platform != "win32":
+        return
 
-Auto Context
-- When Auto Context is on, ContextPad checks the active Windows app and switches only to app notes you have already added.
-- When you manually click a note, Auto Context turns off so your selected note stays open.
-- Turn Auto Context back on when you want automatic app switching again.
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            ctypes.c_wchar_p(APP_USER_MODEL_ID)
+        )
+    except (AttributeError, OSError):
+        pass
 
-Note modes
-- Session notes are for temporary or day-to-day work.
-- Persistent notes are for long-lived information that should stay attached to the note.
-- Info is this help page and is read-only.
 
-Tasks and recovery
-- Add checkbox inserts a visual checkbox row.
-- Click the checkbox or use Toggle checkbox to switch it between unfinished and finished.
-- If an older session still has unfinished tasks, ContextPad shows a recovery banner with Resume and Dismiss.
+def configure_logging() -> None:
+    """Write small rotating runtime logs for packaged-app diagnostics."""
+    if LOGGER.handlers:
+        return
 
-Organization
-- Pin marks important notes.
-- Favorite sorts important app notes first.
-- Color changes the note's left color strip.
-- App goals appear above app notes and sub-notes.
-- Recent shows recently opened notes.
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    log_dir = (
+        Path(local_app_data) / APP_NAME
+        if local_app_data
+        else Path.home() / "AppData" / "Local" / APP_NAME
+    )
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            log_dir / "contextpad.log",
+            maxBytes=512 * 1024,
+            backupCount=2,
+            encoding="utf-8",
+        )
+    except OSError:
+        return
 
-Overlay, timeline, and time
-- The Hotkey button changes the global Overlay shortcut.
-- Press the hotkey to show ContextPad as an in-app overlay.
-- Timeline shows today's opened, saved, and resumed activity.
-- The time label tracks time spent on the selected note today.
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    )
+    LOGGER.addHandler(handler)
+    LOGGER.setLevel(logging.INFO)
+    LOGGER.propagate = False
 
-Window and browser options
-- Overlay keeps ContextPad on top with adjustable transparency.
-- Browser URL mode creates browser-specific notes from the active browser window title.
-- Browser URL mode does not read the raw address bar URL.
 
-Storage
-- Notes and settings are saved in notes.json.
-- Hiding Global Notes only hides them from the sidebar; it does not delete data.
+INFO_TEXT = """ContextPad Help
+
+ContextPad is a fully local workspace for project context, notes, tasks, captures, resources, session history, and file search.
+
+Quick start
+1. Open Add and choose Project Context from Current Window.
+2. Review the detected app and executable, then add title patterns or project folders.
+3. Write temporary work in Session and long-lived information in Persistent.
+4. Turn on Auto Context when you want ContextPad to follow the active window.
+5. Open Context for Resume, Tasks, Timeline, Restore, and Health.
+6. Use Search to find information in local notes and project files.
+
+Use the section selector above this page for detailed instructions.
 """
 
 
 INFO_SECTIONS = {
-    "Overview": """ContextPad keeps notes locally and can switch notes based on the app you are using.
+    "Quick Start": INFO_TEXT,
+    "Project Contexts": """A Project Context keeps related notes and work history together.
 
-- Global Notes are for general items such as Today, Ideas, and Urgent.
-- App Notes appear only when their matching app is the current detected app.
-- Custom sections let you create your own sidebar groups.
-- Notes and settings are saved locally under your Windows user data folder.""",
+- Give it a clear name and optional description.
+- Associate applications or executable names, plain-text or regex window-title patterns, and project folders/search roots.
+- Right-click a Project Context to open its dashboard, edit associations, or create a sub-note.
+- Favorite marks the selected Project Context as important. Pin keeps the selected note easy to reach.
+- Auto Context matches title patterns first, executable/application second, then folder/path.
+- Auto Context never creates a context. If equal-priority matches are ambiguous, ContextPad asks you to choose.
+- Selecting a note manually turns Auto Context off so the UI does not immediately switch away.
+- Legacy App Notes are migrated without deleting their notes or sub-notes.""",
+    "Notes and Tasks": """Each normal note has Session and Persistent content.
+
+- Session is temporary working text and starts empty on a new app launch.
+- Persistent is long-lived information attached to the note.
+- Info is this read-only help page.
+- Use Add checkbox to insert a task row, then click its checkbox to mark it finished or unfinished.
+- Unfinished checkbox tasks from the previous session remain available for recovery even though Session starts empty.
+- Open Context > Tasks for structured project tasks and captures.
+- Captures can be saved as an action, decision, command, snippet, or link, and later resolved.
+- A project goal is shared by the Project Context and its sub-notes.
+- URLs typed in notes are highlighted and can be opened directly.""",
+    "Resume and Timeline": """Context > Resume summarizes where you left off using local project data.
+
+The summary can include last-active time, working duration, project goal, recent files, searches, snippets, unfinished tasks, an important note, issues, and recent timeline events.
+
+Available actions include Resume Workspace, Open Recent Files, View Last Session, View Tasks, and Dismiss.
+
+Timeline records meaningful work such as context and session changes, important files, searches, captures, tasks, goals, pins, and workspace resumes. It does not create noise for every save or click.
+
+Timeline actions can reopen files or captures, convert supported items into tasks, pin useful events, or resume selected work.""",
+    "Local Search": """Search is traditional and fully local. It does not use AI, semantic search, cloud services, or uploads.
+
+- Search covers note titles, Session and Persistent text, goals, tasks, captures, snippets, resources, file names, and readable file contents.
+- Choose a mode such as substring, case-insensitive, case-sensitive, regex, name-only, or content-only.
+- Choose whether to search the current context, all ContextPad notes, project folders, or the available combined scope.
+- Readable formats include TXT, MD, LOG, JSON, XML, YAML, YML, PY, JS, TS, HTML, CSS, SQL, DOCX, PDF, and XLSX.
+- PDF search uses its text layer only; ContextPad does not perform OCR.
+- Result actions include Open, Reveal in Explorer, Copy Path, Pin, and Save Reference.""",
+    "Restore and Health": """Context > Restore builds an explicit workspace checklist. It never restores the whole desktop automatically.
+
+The checklist may include linked folders, recent or pinned files, saved URLs, notes, tasks, and resources. Select only what you want to reopen.
+
+You can also define an optional restore checklist while editing Project Context associations.
+
+Context > Health shows useful project signals such as inactivity, unfinished work, unresolved captures, stale goals, and workspace activity.
+
+Smart Resurfacing can suggest up to three relevant contexts using transparent local scores. You can open, dismiss, or snooze each suggestion.""",
     "Adding and Organizing": """Use Add to create content.
 
-- Current Active Window adds the currently detected app.
-- App From Open Windows registers an app note from an open window. It will appear when that app becomes the current detected app.
-- Global Note creates a general note.
-- App Sub-Note creates a child note under an app.
-- Custom Section creates a new sidebar section.
-- Note In Custom Section creates a note inside a custom section.
-- Right-click a section header to add a note directly inside that section.
+- Project Context from Current Window prefills associations from the active window.
+- Project Context from Open App starts from an application you select.
+- Global Note creates a general note outside any project.
+- Project Sub-Note creates a child note under a Project Context.
+- Custom Section and Note In Custom Section organize other notes.
+- Add Music and Add Media copy attachments into ContextPad's local data folder.
+- Right-click section headers or project items for contextual actions.
 - Drag Global Notes to reorder them.
-- Hover over an editable item and click the pencil to rename it.
-- Clearing the name in the rename dialog deletes it after confirmation.""",
-    "Deleting Notes": """Use Bulk in the sidebar to select and delete multiple notes at once.
+- Hover over an editable item and use the pencil to rename it.
+- Use Bulk to delete multiple notes. Deleting a Project Context also deletes its sub-notes after confirmation.""",
+    "Attachments": """Use Add Music for audio and Add Media for photos or videos.
 
-App Notes deleted in bulk also remove their sub-notes.
+Attachments are copied into ContextPad's local data folder and displayed above the editor. Photos show thumbnails; video and music show preview cards with file details.
 
-Built-in Global Notes and normal notes can be deleted, but built-in section headers such as Global Notes and App Notes cannot be deleted.
+Double-click an attachment to open it with the default Windows app. Select it and press Delete, or use the trash button on its row, to remove it from the note.""",
+    "Overlay, Tray, Hotkey": """Overlay is a separate always-on-top note window.
 
-ContextPad asks for confirmation before deleting notes.""",
-    "Writing Notes": """Session notes are for temporary or day-to-day work.
+- It provides Session and Persistent tabs, an opacity slider for transparency, and Add checkbox.
+- Use Hotkey to configure the global Overlay shortcut. Saving a new shortcut re-registers it immediately.
+- Pressing the shortcut toggles the Overlay even when another app is active.
+- Minimizing the main window hides ContextPad in the Windows system tray.
+- Click or double-click the tray icon to restore the main window.
+- The tray menu provides Open ContextPad, Show Overlay, and Exit.
+- Closing the main window exits ContextPad; use Minimize when you want it to keep running in the tray.
+- Browser matching uses the active browser window title, not the raw address-bar URL.""",
+    "Data and Privacy": """ContextPad stores its data locally under %LOCALAPPDATA%\\ContextPad.
 
-Persistent notes are for long-lived information that should stay attached to the note.
+The data folder contains notes.json, copied attachments, and application logs. The packaged EXE uses the same location, so rebuilding or replacing the EXE does not remove your notes.
 
-URLs typed into the editor are highlighted and can be clicked to open in your browser.
+Legacy notes are migrated into the current structure while preserving their contents.
 
-Use Add checkbox to insert a task row, then click the checkbox or use Toggle checkbox to switch it between unfinished and finished.""",
-    "Attachments": """Use Add Music to attach audio files to the current note.
-
-Use Add Media to attach photos or videos to the current note.
-
-Attachments are copied into ContextPad's local data folder and shown as preview rows above the editor.
-
-Photos show a thumbnail preview. Videos and music show media preview cards with file type details.
-
-Double-click an attachment to open it with the default Windows app. Select an attachment and press Delete, or use the trash button on the row, to remove it from the note.""",
-    "Context and Timeline": """Auto Context checks the active Windows app and switches only to the matching App Note you have already added manually.
-
-ContextPad does not create App Notes automatically from detected windows.
-
-The App Notes sidebar section only shows the current detected app's note. Other saved App Notes stay hidden until their app is active.
-
-Manual note selection turns Auto Context off so your selection is not overwritten.
-
-Timeline shows today's summary, focus time, task status, and detailed activity log.""",
-    "Window Options": """Pin changes to Unpin when the current note is pinned.
-
-Favorite changes to Unfavorite when the current App Note is favorited.
-
-Overlay keeps ContextPad on top. Use the opacity slider beside Overlay to adjust transparency.
-
-Hotkey changes the global Overlay shortcut. Press that shortcut to bring ContextPad up as an overlay.
-
-Browser URL mode creates browser-specific notes from the active browser window title. It does not read the raw address bar URL.""",
+ContextPad does not upload notes or indexed file contents. PDF search reads an existing text layer only and does not run OCR.""",
 }
 
 
@@ -257,6 +302,11 @@ QPushButton[active="true"] {
     background: #2f6fed;
     border-color: #6d9aff;
     color: #ffffff;
+}
+
+QPushButton#resumeActionButton {
+    padding: 5px 8px;
+    font-size: 12px;
 }
 
 QPushButton#sidebarEditButton {
@@ -411,6 +461,27 @@ QTabBar::tab:selected {
 """
 
 
+class WindowsHotkeyEventFilter(QAbstractNativeEventFilter):
+    """Forward WM_HOTKEY messages from Qt's native Windows event loop."""
+
+    def __init__(self, callback) -> None:
+        super().__init__()
+        self.callback = callback
+
+    def nativeEventFilter(self, event_type, message):
+        if sys.platform != "win32":
+            return False, 0
+
+        try:
+            msg = ctypes.wintypes.MSG.from_address(int(message))
+        except (TypeError, ValueError):
+            return False, 0
+
+        if msg.message == WM_HOTKEY:
+            return bool(self.callback(int(msg.wParam))), 0
+        return False, 0
+
+
 class GlobalHotkey(QObject):
     activated = Signal()
     registration_changed = Signal(bool, str)
@@ -440,9 +511,12 @@ class GlobalHotkey(QObject):
         self._registered = False
         self._hotkey_id = 0xC0DE
         self.sequence = sequence
-        self._timer = QTimer(self)
-        self._timer.setInterval(100)
-        self._timer.timeout.connect(self._poll)
+        self._native_filter = WindowsHotkeyEventFilter(self._handle_native_hotkey)
+        self._native_filter_installed = False
+        application = QApplication.instance()
+        if application is not None:
+            application.installNativeEventFilter(self._native_filter)
+            self._native_filter_installed = True
         self.register(sequence)
 
     def register(self, sequence: str) -> bool:
@@ -453,6 +527,12 @@ class GlobalHotkey(QObject):
             self.registration_changed.emit(False, "Global hotkeys are only available on Windows.")
             return False
 
+        if not self._native_filter_installed:
+            message = "Qt native event filter is unavailable."
+            LOGGER.error("hotkey_registration_failed reason=%r", message)
+            self.registration_changed.emit(False, message)
+            return False
+
         parsed = self._parse_sequence(self.sequence)
         if parsed is None:
             self.registration_changed.emit(False, f"Unsupported hotkey: {self.sequence}")
@@ -460,13 +540,30 @@ class GlobalHotkey(QObject):
 
         modifiers, key_code = parsed
 
-        user32 = ctypes.windll.user32
-        self._registered = bool(user32.RegisterHotKey(None, self._hotkey_id, modifiers, key_code))
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        ctypes.set_last_error(0)
+        self._registered = bool(
+            user32.RegisterHotKey(
+                None,
+                self._hotkey_id,
+                modifiers | MOD_NOREPEAT,
+                key_code,
+            )
+        )
         if self._registered:
-            self._timer.start()
+            LOGGER.info(
+                "hotkey_registered sequence=%r id=%d", self.sequence, self._hotkey_id
+            )
             self.registration_changed.emit(True, self.sequence)
         else:
-            self.registration_changed.emit(False, f"Could not register hotkey: {self.sequence}")
+            error_code = ctypes.get_last_error()
+            message = f"Could not register hotkey: {self.sequence} (Windows error {error_code})"
+            LOGGER.error(
+                "hotkey_registration_failed sequence=%r winerror=%d",
+                self.sequence,
+                error_code,
+            )
+            self.registration_changed.emit(False, message)
         return self._registered
 
     def current_sequence(self) -> str:
@@ -475,23 +572,27 @@ class GlobalHotkey(QObject):
     def is_registered(self) -> bool:
         return self._registered
 
-    def _poll(self) -> None:
-        if not self._registered:
-            return
-
-        user32 = ctypes.windll.user32
-        msg = ctypes.wintypes.MSG()
-        WM_HOTKEY = 0x0312
-        PM_REMOVE = 0x0001
-        while user32.PeekMessageW(ctypes.byref(msg), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
-            if msg.message == WM_HOTKEY and msg.wParam == self._hotkey_id:
-                self.activated.emit()
+    def _handle_native_hotkey(self, hotkey_id: int) -> bool:
+        if not self._registered or hotkey_id != self._hotkey_id:
+            return False
+        LOGGER.info("hotkey_activated sequence=%r id=%d", self.sequence, hotkey_id)
+        self.activated.emit()
+        return True
 
     def unregister(self) -> None:
         if self._registered and sys.platform == "win32":
             ctypes.windll.user32.UnregisterHotKey(None, self._hotkey_id)
+            LOGGER.info(
+                "hotkey_unregistered sequence=%r id=%d", self.sequence, self._hotkey_id
+            )
             self._registered = False
-        self._timer.stop()
+
+    def shutdown(self) -> None:
+        self.unregister()
+        application = QApplication.instance()
+        if self._native_filter_installed and application is not None:
+            application.removeNativeEventFilter(self._native_filter)
+            self._native_filter_installed = False
 
     @classmethod
     def _parse_sequence(cls, sequence: str) -> tuple[int, int] | None:
@@ -770,7 +871,7 @@ class NoteEditorController(QObject):
 class AppPickerDialog(QDialog):
     def __init__(self, app_names: list[str], parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Add App Note")
+        self.setWindowTitle("Choose Open App")
         self.setMinimumSize(380, 460)
 
         layout = QVBoxLayout(self)
@@ -838,11 +939,11 @@ class AddDialog(QDialog):
         hint.setObjectName("mutedLabel")
         layout.addWidget(hint)
 
-        current_app_button = QPushButton(f"Current Active Window: {active_app_name}")
+        current_app_button = QPushButton(f"Project Context from Current Window: {active_app_name}")
         current_app_button.clicked.connect(self._add_current_app)
         layout.addWidget(current_app_button)
 
-        open_app_button = QPushButton("App From Open Windows")
+        open_app_button = QPushButton("Project Context from Open App")
         open_app_button.clicked.connect(self._add_open_app)
         layout.addWidget(open_app_button)
 
@@ -850,7 +951,7 @@ class AddDialog(QDialog):
         global_button.clicked.connect(self._add_global)
         layout.addWidget(global_button)
 
-        subnote_button = QPushButton("App Sub-Note")
+        subnote_button = QPushButton("Project Sub-Note")
         subnote_button.clicked.connect(self._add_subnote)
         layout.addWidget(subnote_button)
 
@@ -1056,7 +1157,7 @@ class BulkDeleteDialog(QDialog):
         title.setObjectName("noteTitle")
         layout.addWidget(title)
 
-        hint = QLabel("Select notes to delete. App Notes include their sub-notes.")
+        hint = QLabel("Select notes to delete. Project Contexts include their sub-notes.")
         hint.setObjectName("mutedLabel")
         layout.addWidget(hint)
 
@@ -1086,22 +1187,19 @@ class BulkDeleteDialog(QDialog):
 
 class TimelineDialog(QDialog):
     ACTION_LABELS = {
-        "opened": "Opened",
-        "saved": "Saved",
+        "context_created": "Context Created",
+        "context_started": "Context Started",
+        "context_resumed": "Context Resumed",
+        "important_file_opened": "Important File Opened",
+        "search_performed": "Search Performed",
+        "capture_created": "Capture Created",
+        "task_created": "Task Created",
+        "task_completed": "Task Completed",
+        "file_pinned": "File Pinned",
         "session_resumed": "Resumed Session",
-        "created": "Created",
-        "renamed": "Renamed",
-        "pinned": "Pinned",
-        "unpinned": "Unpinned",
-        "favorited": "Favorited",
-        "unfavorited": "Unfavorited",
-        "color_changed": "Changed Color",
         "goal_updated": "Updated Goal",
-        "checkbox_added": "Added Checkbox",
-        "checkbox_toggled": "Toggled Checkbox",
-        "deleted": "Deleted",
-        "attachment_added": "Added Attachment",
-        "attachment_deleted": "Deleted Attachment",
+        "session_ended": "Session Ended",
+        "workspace_resumed": "Workspace Resumed",
     }
 
     def __init__(self, store: NoteStore, parent: QWidget | None = None) -> None:
@@ -1133,21 +1231,19 @@ class TimelineDialog(QDialog):
         work_entries = self.store.todays_work_entries()
         task_stats = self.store.todays_task_stats()
 
-        opened_notes = {
-            (event.get("type", ""), event.get("name", ""))
+        worked_contexts = {
+            str(event.get("name", ""))
             for event in events
-            if event.get("event") == "opened"
+            if event.get("type") in {"project", "apps"} and event.get("name")
         }
-        save_count = sum(1 for event in events if event.get("event") == "saved")
         total_work_seconds = sum(entry["seconds"] for entry in work_entries)
         open_tasks = sum(item["open"] for item in task_stats)
         done_tasks = sum(item["done"] for item in task_stats)
 
         lines = [
             "Summary",
-            f"- Events recorded: {len(events)}",
-            f"- Notes opened: {len(opened_notes)}",
-            f"- Saves: {save_count}",
+            f"- Meaningful events: {len(events)}",
+            f"- Project contexts worked: {len(worked_contexts)}",
             f"- Focus time: {self._format_duration(total_work_seconds)}",
             f"- Tasks: {done_tasks} done, {open_tasks} unfinished",
             "",
@@ -1281,6 +1377,9 @@ class DragHeader(QFrame):
 
 
 class OverlayWindow(QWidget):
+    opacity_changed = Signal(int)
+    mode_changed = Signal(str)
+
     def __init__(self, store: NoteStore, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.store = store
@@ -1294,7 +1393,7 @@ class OverlayWindow(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.FramelessWindowHint
         )
-        self.resize(430, 360)
+        self.resize(480, 430)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 14)
@@ -1320,9 +1419,41 @@ class OverlayWindow(QWidget):
         self.context_label.setObjectName("mutedLabel")
         layout.addWidget(self.context_label)
 
+        self.mode_tabs = QTabBar()
+        self.mode_tabs.addTab("Session Notes")
+        self.mode_tabs.addTab("Persistent Notes")
+        self.mode_tabs.currentChanged.connect(self._on_mode_changed)
+        layout.addWidget(self.mode_tabs)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(8)
+
+        opacity_label = QLabel("Opacity")
+        opacity_label.setObjectName("mutedLabel")
+        controls.addWidget(opacity_label)
+
+        self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.opacity_slider.setRange(60, 100)
+        self.opacity_slider.setFixedWidth(130)
+        self.opacity_slider.setToolTip("Lower values make the overlay more transparent.")
+        self.opacity_slider.valueChanged.connect(self._on_opacity_changed)
+        controls.addWidget(self.opacity_slider)
+
+        self.opacity_value_label = QLabel("94%")
+        self.opacity_value_label.setObjectName("mutedLabel")
+        self.opacity_value_label.setFixedWidth(42)
+        controls.addWidget(self.opacity_value_label)
+        controls.addStretch()
+
+        self.checkbox_button = QPushButton("Add checkbox")
+        self.checkbox_button.clicked.connect(self._insert_checkbox)
+        controls.addWidget(self.checkbox_button)
+        layout.addLayout(controls)
+
         self.editor = CheckableTextEdit()
         self.editor.setPlaceholderText("Select a note to edit in overlay...")
         self.editor.textChanged.connect(self._on_text_changed)
+        self.editor.checkbox_toggled.connect(self._on_checkbox_clicked)
         layout.addWidget(self.editor, 1)
 
         self.save_timer = QTimer(self)
@@ -1337,9 +1468,12 @@ class OverlayWindow(QWidget):
         self.mode = mode if mode in {"session", "persistent"} else "session"
 
         self._loading = True
+        self.mode_tabs.blockSignals(True)
+        self.mode_tabs.setCurrentIndex(0 if self.mode == "session" else 1)
+        self.mode_tabs.blockSignals(False)
         if note_type and note_name:
             self.title_label.setText(self.store.display_name(note_type, note_name))
-            self.context_label.setText(f"{mode.title()} Overlay")
+            self.context_label.setText(f"{self.mode.title()} Overlay")
             self.editor.setReadOnly(False)
             self.editor.setPlainText(self.store.note_content(note_type, note_name, self.mode))
         else:
@@ -1347,9 +1481,17 @@ class OverlayWindow(QWidget):
             self.context_label.setText("No note selected")
             self.editor.setReadOnly(True)
             self.editor.setPlainText("")
+        has_note = bool(note_type and note_name)
+        self.mode_tabs.setEnabled(has_note)
+        self.checkbox_button.setEnabled(has_note)
         self._loading = False
 
-        self.setWindowOpacity(max(0.6, min(1.0, opacity)))
+        opacity_value = int(round(max(0.6, min(1.0, opacity)) * 100))
+        self.opacity_slider.blockSignals(True)
+        self.opacity_slider.setValue(opacity_value)
+        self.opacity_slider.blockSignals(False)
+        self.opacity_value_label.setText(f"{opacity_value}%")
+        self.setWindowOpacity(opacity_value / 100)
         self.show()
         self.raise_()
         self.activateWindow()
@@ -1367,6 +1509,39 @@ class OverlayWindow(QWidget):
         if not self._loading:
             self.save_timer.start()
 
+    def _on_mode_changed(self, index: int) -> None:
+        if self._loading or not self.note_type or not self.note_name:
+            return
+        self.save_now()
+        self.mode = "session" if index == 0 else "persistent"
+        self._loading = True
+        self.context_label.setText(f"{self.mode.title()} Overlay")
+        self.editor.setPlainText(
+            self.store.note_content(self.note_type, self.note_name, self.mode)
+        )
+        self._loading = False
+        self.mode_changed.emit(self.mode)
+
+    def _on_opacity_changed(self, value: int) -> None:
+        self.opacity_value_label.setText(f"{value}%")
+        self.setWindowOpacity(value / 100)
+        self.store.set_setting("overlay_opacity", value / 100)
+        self.opacity_changed.emit(value)
+
+    def _insert_checkbox(self) -> None:
+        if not self.note_type or not self.note_name or self.editor.isReadOnly():
+            return
+        self.editor.insert_checkbox()
+        self.store.add_timeline_event(
+            "checkbox_added", self.note_type, self.note_name, self.mode
+        )
+
+    def _on_checkbox_clicked(self) -> None:
+        if self.note_type and self.note_name and not self.editor.isReadOnly():
+            self.store.add_timeline_event(
+                "checkbox_toggled", self.note_type, self.note_name, self.mode
+            )
+
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
@@ -1374,6 +1549,11 @@ class MainWindow(QMainWindow):
         self.store = NoteStore()
         self.detector = ActiveAppDetector()
         self.current_detected_app = "Unknown App"
+        self.current_observation: dict[str, object] = {}
+        self.current_matched_project = ""
+        self.last_ambiguity_signature = ""
+        self.last_restore_prompt_project = ""
+        self.last_checkbox_done_count = 0
         self.current_note_type = ""
         self.current_note_name = ""
         self.current_mode = "session"
@@ -1382,12 +1562,15 @@ class MainWindow(QMainWindow):
         self.recent_buttons: list[QPushButton] = []
         self.work_started_at = time.monotonic()
         self.overlay_window: OverlayWindow | None = None
+        self.tray_icon: QSystemTrayIcon | None = None
+        self._tray_hint_shown = False
 
         self.setWindowTitle(APP_NAME)
         self.resize(1220, 760)
-        self.setMinimumSize(980, 600)
+        self.setMinimumSize(1120, 600)
 
         self._build_ui()
+        self._setup_system_tray()
 
         self.editor_controller = NoteEditorController(self.store, self.editor)
         self.editor_controller.status_changed.connect(self.save_status_label.setText)
@@ -1407,7 +1590,7 @@ class MainWindow(QMainWindow):
         self._rebuild_sidebar()
 
         if self.store.settings().get("auto_context", True):
-            if not self._switch_to_app_note(self.current_detected_app):
+            if not self._switch_to_project_context(self.current_matched_project):
                 self._select_initial_note()
         else:
             self._select_initial_note()
@@ -1472,6 +1655,14 @@ class MainWindow(QMainWindow):
         self.hotkey_button = QPushButton("Hotkey")
         self.hotkey_button.clicked.connect(self._open_hotkey_settings)
         top_layout.addWidget(self.hotkey_button)
+
+        self.search_button = QPushButton("Search")
+        self.search_button.clicked.connect(self._open_search)
+        top_layout.addWidget(self.search_button)
+
+        self.project_button = QPushButton("Context")
+        self.project_button.clicked.connect(lambda: self._open_project_dashboard("Resume"))
+        top_layout.addWidget(self.project_button)
 
         self.save_status_label = QLabel("Saved")
         self.save_status_label.setObjectName("saveStatus")
@@ -1538,6 +1729,32 @@ class MainWindow(QMainWindow):
         editor_layout = QVBoxLayout(editor_panel)
         editor_layout.setContentsMargins(16, 16, 16, 16)
         editor_layout.setSpacing(12)
+
+        self.context_resume_card = QFrame()
+        self.context_resume_card.setObjectName("recoveryBanner")
+        self.context_resume_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self.context_resume_card.setMaximumHeight(150)
+        context_resume_layout = QVBoxLayout(self.context_resume_card)
+        context_resume_layout.setContentsMargins(12, 10, 12, 10)
+        self.context_resume_label = QLabel("")
+        self.context_resume_label.setWordWrap(True)
+        context_resume_layout.addWidget(self.context_resume_label)
+        context_actions = QHBoxLayout()
+        for label, callback in (
+            ("Resume", self._resume_project_context),
+            ("Open Recent Files", self._open_resume_recent_files),
+            ("View Last Session", lambda: self._open_project_dashboard("Resume")),
+            ("View Tasks", lambda: self._open_project_dashboard("Tasks")),
+            ("Dismiss", self._dismiss_context_resume),
+        ):
+            button = QPushButton(label)
+            button.setObjectName("resumeActionButton")
+            button.clicked.connect(callback)
+            context_actions.addWidget(button)
+        context_actions.addStretch()
+        context_resume_layout.addLayout(context_actions)
+        editor_layout.addWidget(self.context_resume_card)
+        self.context_resume_card.hide()
 
         self.recovery_banner = QFrame()
         self.recovery_banner.setObjectName("recoveryBanner")
@@ -1617,9 +1834,6 @@ class MainWindow(QMainWindow):
         self.checkbox_button = QPushButton("Add checkbox")
         self.checkbox_button.clicked.connect(self._insert_checkbox)
         mode_layout.addWidget(self.checkbox_button)
-        self.toggle_checkbox_button = QPushButton("Toggle checkbox")
-        self.toggle_checkbox_button.clicked.connect(self._toggle_current_checkbox)
-        mode_layout.addWidget(self.toggle_checkbox_button)
         editor_layout.addLayout(mode_layout)
 
         self.attachments_label = QLabel("Attachments")
@@ -1658,6 +1872,83 @@ class MainWindow(QMainWindow):
                 self._hide_sidebar_edit_button()
         return super().eventFilter(watched, event)
 
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.WindowStateChange
+            and self.isMinimized()
+            and self.tray_icon is not None
+            and self.tray_icon.isVisible()
+        ):
+            QTimer.singleShot(0, self._hide_to_tray)
+
+    def _setup_system_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            LOGGER.warning("system_tray_unavailable")
+            return
+        icon_path = bundled_resource_path(APP_ICON_FILENAME)
+        icon = QIcon(str(icon_path)) if icon_path.is_file() else self.windowIcon()
+        self.tray_icon = QSystemTrayIcon(icon, self)
+        self.tray_icon.setToolTip(APP_NAME)
+
+        tray_menu = QMenu(self)
+        tray_menu.addAction("Open ContextPad", self._restore_from_tray)
+        tray_menu.addAction("Show Overlay", self._show_overlay_from_tray)
+        tray_menu.addSeparator()
+        tray_menu.addAction("Exit", self._exit_from_tray)
+        self.tray_icon.setContextMenu(tray_menu)
+        self.tray_icon.activated.connect(self._on_tray_activated)
+        self.tray_icon.show()
+        LOGGER.info("system_tray_ready")
+
+    def _hide_to_tray(self) -> None:
+        if self.tray_icon is None or not self.tray_icon.isVisible():
+            return
+        self.editor_controller.save_now()
+        self.hide()
+        LOGGER.info("window_hidden_to_tray")
+        if not self._tray_hint_shown:
+            self.tray_icon.showMessage(
+                APP_NAME,
+                "ContextPad is still running. Open it from the tray or use the Overlay hotkey.",
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
+            self._tray_hint_shown = True
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        LOGGER.info("window_restored_from_tray")
+        if sys.platform == "win32":
+            try:
+                hwnd = int(self.winId())
+                ctypes.windll.user32.ShowWindow(hwnd, 9)
+                ctypes.windll.user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+
+    def _show_overlay_from_tray(self) -> None:
+        if not self.overlay_check.isChecked():
+            self.overlay_check.setChecked(True)
+        else:
+            self._apply_overlay(True)
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in {
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        }:
+            self._restore_from_tray()
+
+    def _exit_from_tray(self) -> None:
+        LOGGER.info("tray_exit_requested")
+        self.close()
+        application = QApplication.instance()
+        if application is not None:
+            application.quit()
+
     def _update_sidebar_edit_button(self, item: QTreeWidgetItem | None) -> None:
         if item is None or self._sidebar_item_data(item) is None:
             self._hide_sidebar_edit_button()
@@ -1684,7 +1975,7 @@ class MainWindow(QMainWindow):
         if not data:
             return None
         item_type, item_name = data
-        if item_type in {"global", "apps", "app_sub", "section", "section_note"}:
+        if item_type in {"global", "project", "project_sub", "section", "section_note"}:
             return item_type, item_name
         return None
 
@@ -1701,11 +1992,13 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         if item_type == "section_root" and item_name == "global":
             menu.addAction("Add Global Note", self._create_global_note)
-        elif item_type == "section_root" and item_name == "apps":
-            menu.addAction("Add Current App Note", self._add_current_active_app)
+        elif item_type == "section_root" and item_name == "projects":
+            menu.addAction("Add Project Context", self._add_current_active_app)
         elif item_type == "section":
             menu.addAction(f"Add Note to {item_name}", lambda: self._create_section_note_for_section(item_name))
-        elif item_type == "apps":
+        elif item_type == "project":
+            menu.addAction(f"Open {item_name} Dashboard", lambda: self._open_project_dashboard("Resume", item_name))
+            menu.addAction(f"Edit {item_name} Associations", lambda: self._edit_project_context(item_name))
             menu.addAction(f"Add Sub-Note to {item_name}", lambda: self._create_app_subnote_for_app(item_name))
         else:
             return
@@ -1758,18 +2051,52 @@ class MainWindow(QMainWindow):
             self._apply_overlay(True)
 
     def _poll_active_app(self) -> None:
-        if self.browser_context_check.isChecked():
-            detected = self.detector.active_browser_context_name() or "Unknown App"
-        else:
-            detected = self.detector.active_app_name() or "Unknown App"
+        observation = self.detector.active_window_context()
+        detected = str(observation.get("application", "Unknown App")) or "Unknown App"
+        if self.browser_context_check.isChecked() and detected in {"Chrome", "Edge", "Firefox"}:
+            detected = self.detector.active_browser_context_name() or detected
+            observation["application"] = detected.split(":", 1)[0]
 
-        if detected != self.current_detected_app:
-            self.current_detected_app = detected
-            self.current_app_label.setText(f"Active: {detected}")
+        match = self.store.match_project_context(observation)
+        matched_project = str(match.get("match", ""))
+        if match.get("ambiguous"):
+            signature = f"{observation.get('pid')}|{observation.get('title')}|{','.join(match.get('candidates', []))}"
+            if signature != self.last_ambiguity_signature:
+                self.last_ambiguity_signature = signature
+                selected, accepted = QInputDialog.getItem(
+                    self,
+                    "Choose Project Context",
+                    f"Multiple contexts match by {match.get('reason')}. Choose one:",
+                    list(match.get("candidates", [])),
+                    0,
+                    False,
+                )
+                if accepted:
+                    matched_project = selected
+
+        changed = (
+            detected != self.current_detected_app
+            or matched_project != self.current_matched_project
+            or observation.get("title") != self.current_observation.get("title")
+        )
+        self.current_observation = observation
+        self.current_detected_app = detected
+        self.current_matched_project = matched_project
+        suffix = f" · Project: {matched_project}" if matched_project else " · No project match"
+        self.current_app_label.setText(f"Active: {detected}{suffix}")
+        if changed:
             self._handle_app_context_changed()
 
-        if self.auto_context_check.isChecked():
-            self._switch_to_app_note(self.current_detected_app)
+        if self.auto_context_check.isChecked() and matched_project:
+            switched = self._switch_to_project_context(matched_project)
+            project = self.store.get_note("project", matched_project)
+            if (
+                switched
+                and project.get("restore_settings", {}).get("show_on_activate", False)
+                and self.last_restore_prompt_project != matched_project
+            ):
+                self.last_restore_prompt_project = matched_project
+                QTimer.singleShot(0, lambda name=matched_project: self._open_project_dashboard("Restore", name))
 
     def _rebuild_sidebar(self) -> None:
         self.sidebar_tree.blockSignals(True)
@@ -1787,19 +2114,19 @@ class MainWindow(QMainWindow):
                 global_root.addChild(item)
             global_root.setExpanded(True)
 
-        app_root = self._section_item("App Notes")
-        app_root.setData(0, Qt.ItemDataRole.UserRole, ("section_root", "apps"))
+        app_root = self._section_item("Project Contexts")
+        app_root.setData(0, Qt.ItemDataRole.UserRole, ("section_root", "projects"))
         app_root.setFlags(Qt.ItemFlag.ItemIsEnabled)
         self.sidebar_tree.addTopLevelItem(app_root)
-        app_notes = self._visible_app_notes()
+        app_notes = self.store.project_contexts()
         if not app_notes:
             app_root.addChild(self._empty_item("None"))
         for note_name in app_notes:
-            app_item = self._note_item("apps", note_name)
+            app_item = self._note_item("project", note_name)
             app_root.addChild(app_item)
             for subnote_name in self.store.app_subnotes(note_name):
                 sub_ref = self.store.encode_subnote_name(note_name, subnote_name)
-                sub_item = self._note_item("app_sub", sub_ref)
+                sub_item = self._note_item("project_sub", sub_ref)
                 app_item.addChild(sub_item)
             app_item.setExpanded(True)
         app_root.setExpanded(True)
@@ -1823,27 +2150,28 @@ class MainWindow(QMainWindow):
         self._rebuild_recents()
 
     def _visible_app_notes(self) -> list[str]:
-        active_app = self.current_detected_app.strip() or "Unknown App"
-        if self.store.note_exists("apps", active_app):
-            return [active_app]
-        return []
+        return self.store.project_contexts()
 
     def _current_note_app_name(self) -> str:
-        if self.current_note_type == "apps":
+        if self.current_note_type == "project":
             return self.current_note_name
-        if self.current_note_type == "app_sub":
+        if self.current_note_type == "project_sub":
             app_name, _ = self.store.decode_subnote_name(self.current_note_name)
             return app_name
         return ""
 
     def _handle_app_context_changed(self) -> None:
-        current_app_note = self._current_note_app_name()
-        if current_app_note and current_app_note != self.current_detected_app:
-            self.current_note_type = ""
-            self.current_note_name = ""
-            self._rebuild_sidebar()
-            self._select_initial_note()
-            return
+        if self.auto_context_check.isChecked() and not self.current_matched_project:
+            current_project = self._current_note_app_name()
+            if current_project:
+                self._commit_work_time()
+                self.store.end_context_session(current_project)
+                self.current_note_type = ""
+                self.current_note_name = ""
+                globals_available = self.store.global_notes()
+                if globals_available:
+                    self._select_note("global", globals_available[0])
+                    return
         self._rebuild_sidebar()
 
     def _section_item(self, title: str) -> QTreeWidgetItem:
@@ -1865,12 +2193,12 @@ class MainWindow(QMainWindow):
     def _note_item(self, note_type: str, note_name: str) -> QTreeWidgetItem:
         note = self.store.get_note(note_type, note_name)
         prefixes = []
-        if note.get("favorite") and note_type == "apps":
+        if note.get("favorite") and note_type == "project":
             prefixes.append("Fav")
         if note.get("pinned"):
             prefixes.append("Pinned")
         label_prefix = f"[{', '.join(prefixes)}] " if prefixes else ""
-        if note_type == "app_sub":
+        if note_type == "project_sub":
             _, display_name = self.store.decode_subnote_name(note_name)
         elif note_type == "section_note":
             _, display_name = self.store.decode_section_note_name(note_name)
@@ -1886,6 +2214,7 @@ class MainWindow(QMainWindow):
     def _rebuild_recents(self) -> None:
         for button in self.recent_buttons:
             self.recent_buttons_layout.removeWidget(button)
+            button.hide()
             button.deleteLater()
         self.recent_buttons.clear()
 
@@ -1898,18 +2227,7 @@ class MainWindow(QMainWindow):
             self.recent_buttons.append(button)
 
     def _visible_recent_notes(self) -> list[dict[str, str]]:
-        visible = []
-        for recent in self.store.recent_notes():
-            note_type = recent["type"]
-            name = recent["name"]
-            if note_type == "apps" and name != self.current_detected_app:
-                continue
-            if note_type == "app_sub":
-                app_name, _ = self.store.decode_subnote_name(name)
-                if app_name != self.current_detected_app:
-                    continue
-            visible.append(recent)
-        return visible
+        return self.store.recent_notes()
 
     def _select_recent(self) -> None:
         button = self.sender()
@@ -1957,8 +2275,10 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def _add_current_active_app(self) -> None:
-        app_name = self.current_detected_app or self.detector.active_app_name() or "Unknown App"
-        self._add_app_note(app_name)
+        self._new_project_context(
+            self.current_observation or self.detector.active_window_context(),
+            self.current_matched_project or self.current_detected_app,
+        )
 
     def _open_app_picker(self) -> None:
         app_names = sorted(set(self.detector.available_app_names(include_common=False)), key=str.casefold)
@@ -1973,18 +2293,49 @@ class MainWindow(QMainWindow):
         if not app_name:
             return
 
-        self._add_app_note(app_name)
+        self._new_project_context({"application": app_name}, app_name)
 
     def _add_app_note(self, app_name: str) -> None:
-        is_current_context = app_name == self.current_detected_app
-        if is_current_context and self.auto_context_check.isChecked():
+        self._new_project_context({"application": app_name}, app_name)
+
+    def _new_project_context(self, observation: dict[str, object], suggested_name: str = "") -> None:
+        if suggested_name in self.store.project_contexts():
+            self._select_note("project", suggested_name)
+            return
+        dialog = ProjectContextDialog(observation, suggested_name, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        name = str(values.pop("name"))
+        try:
+            project_name = self.store.create_project_context(name, **values)
+        except ValueError as error:
+            self._show_error(str(error))
+            return
+        if self.auto_context_check.isChecked():
             self.auto_context_check.setChecked(False)
-        created = self.store.ensure_app_note(app_name)
-        if created:
-            self.store.add_timeline_event("created", "apps", app_name)
+        self.current_matched_project = project_name
         self._rebuild_sidebar()
-        if is_current_context:
-            self._select_note("apps", app_name)
+        self._select_note("project", project_name)
+
+    def _edit_project_context(self, project_name: str) -> None:
+        if project_name not in self.store.project_contexts():
+            return
+        project = self.store.get_note("project", project_name)
+        dialog = ProjectContextDialog(self.current_observation, project_name, project, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        new_name = str(values.pop("name"))
+        try:
+            if new_name != project_name:
+                project_name = self.store.rename_note("project", project_name, new_name)
+            self.store.update_project_context(project_name, **values)
+        except ValueError as error:
+            self._show_error(str(error))
+            return
+        self._rebuild_sidebar()
+        self._select_note("project", project_name)
 
     def _create_global_note(self) -> None:
         name, accepted = QInputDialog.getText(self, "New Global Note", "Global note name:")
@@ -2008,28 +2359,28 @@ class MainWindow(QMainWindow):
         self._create_app_subnote_for_app(app_name)
 
     def _create_app_subnote_for_app(self, app_name: str) -> None:
-        self.store.ensure_app_note(app_name)
+        if not app_name or app_name not in self.store.project_contexts():
+            self._show_error("Select or create a Project Context first.")
+            return
 
         name, accepted = QInputDialog.getText(
             self,
-            "New App Sub-Note",
+            "New Project Sub-Note",
             f"Sub-note name for {app_name}:",
         )
         if not accepted:
             return
 
         try:
-            sub_ref = self.store.create_app_subnote(app_name, name)
+            sub_ref = self.store.create_project_subnote(app_name, name)
         except ValueError as error:
             self._show_error(str(error))
             return
 
         if self.auto_context_check.isChecked():
             self.auto_context_check.setChecked(False)
-        self.store.add_timeline_event("created", "app_sub", sub_ref, app_name)
         self._rebuild_sidebar()
-        if app_name == self.current_detected_app:
-            self._select_note("app_sub", sub_ref)
+        self._select_note("project_sub", sub_ref)
 
     def _create_custom_section(self) -> None:
         name, accepted = QInputDialog.getText(self, "New Section", "Section name:")
@@ -2155,7 +2506,7 @@ class MainWindow(QMainWindow):
             self._refresh_attachments()
 
     def _rename_note(self, note_type: str, note_name: str) -> None:
-        if note_type == "app_sub":
+        if note_type == "project_sub":
             _, current_display_name = self.store.decode_subnote_name(note_name)
         elif note_type == "section_note":
             _, current_display_name = self.store.decode_section_note_name(note_name)
@@ -2254,11 +2605,11 @@ class MainWindow(QMainWindow):
         notes: list[tuple[str, str, str]] = []
         for note_name in self.store.global_notes():
             notes.append(("global", note_name, f"Global - {note_name}"))
-        for app_name in self.store.app_notes():
-            notes.append(("apps", app_name, f"App - {app_name}"))
+        for app_name in self.store.project_contexts():
+            notes.append(("project", app_name, f"Project - {app_name}"))
             for subnote_name in self.store.app_subnotes(app_name):
                 sub_ref = self.store.encode_subnote_name(app_name, subnote_name)
-                notes.append(("app_sub", sub_ref, f"Sub - {app_name} / {subnote_name}"))
+                notes.append(("project_sub", sub_ref, f"Sub - {app_name} / {subnote_name}"))
         for section_name in self.store.custom_sections():
             for note_name in self.store.section_notes(section_name):
                 note_ref = self.store.encode_section_note_name(section_name, note_name)
@@ -2267,7 +2618,7 @@ class MainWindow(QMainWindow):
 
     def _delete_note(self, note_type: str, note_name: str) -> None:
         display_name = self.store.display_name(note_type, note_name)
-        if note_type == "apps":
+        if note_type == "project":
             message = f"Delete '{display_name}' and all of its sub-notes?"
         else:
             message = f"Delete '{display_name}'?"
@@ -2328,18 +2679,18 @@ class MainWindow(QMainWindow):
     def _is_current_or_child(self, note_type: str, note_name: str) -> bool:
         if self.current_note_type == note_type and self.current_note_name == note_name:
             return True
-        if note_type == "apps" and self.current_note_type == "app_sub":
+        if note_type == "project" and self.current_note_type == "project_sub":
             app_name, _ = self.store.decode_subnote_name(self.current_note_name)
             return app_name == note_name
         return False
 
     def _current_app_context_name(self) -> str:
-        if self.current_note_type == "apps":
+        if self.current_note_type == "project":
             return self.current_note_name
-        if self.current_note_type == "app_sub":
+        if self.current_note_type == "project_sub":
             app_name, _ = self.store.decode_subnote_name(self.current_note_name)
             return app_name
-        return self.current_detected_app or "Unknown App"
+        return self.current_matched_project
 
     def _current_section_context_name(self) -> str:
         if self.current_note_type == "section_note":
@@ -2358,12 +2709,12 @@ class MainWindow(QMainWindow):
     def _on_auto_context_toggled(self, checked: bool) -> None:
         self.store.set_setting("auto_context", checked)
         if checked:
-            self._switch_to_app_note(self.current_detected_app)
+            self._switch_to_project_context(self.current_matched_project)
 
     def _on_global_notes_toggled(self, checked: bool) -> None:
         self.store.set_setting("show_global_notes", checked)
         if not checked and self.current_note_type == "global":
-            if not self._switch_to_app_note(self.current_detected_app):
+            if not self._switch_to_project_context(self.current_matched_project):
                 self._select_first_app_note()
         self._rebuild_sidebar()
 
@@ -2388,6 +2739,11 @@ class MainWindow(QMainWindow):
                 self.overlay_window.hide()
 
     def _show_overlay_from_hotkey(self) -> None:
+        LOGGER.info(
+            "overlay_hotkey_toggle visible=%s checked=%s",
+            self.overlay_window is not None and self.overlay_window.isVisible(),
+            self.overlay_check.isChecked(),
+        )
         if self.overlay_window is not None and self.overlay_window.isVisible():
             self.overlay_check.setChecked(False)
             return
@@ -2400,11 +2756,25 @@ class MainWindow(QMainWindow):
         self.editor_controller.save_now()
         if self.overlay_window is None:
             self.overlay_window = OverlayWindow(self.store)
+            self.overlay_window.opacity_changed.connect(
+                self._sync_overlay_opacity_from_panel
+            )
+            self.overlay_window.mode_changed.connect(self._sync_mode_from_overlay)
 
         opacity = float(self.store.settings().get("overlay_opacity", 0.94))
-        note_type = self.current_note_type if self.current_mode != "info" else ""
-        note_name = self.current_note_name if self.current_mode != "info" else ""
-        self.overlay_window.show_note(note_type, note_name, self.current_mode, opacity)
+        overlay_mode = self.current_mode
+        if overlay_mode not in {"session", "persistent"}:
+            overlay_mode = (
+                self.last_note_mode
+                if self.last_note_mode in {"session", "persistent"}
+                else "session"
+            )
+        self.overlay_window.show_note(
+            self.current_note_type,
+            self.current_note_name,
+            overlay_mode,
+            opacity,
+        )
         if sys.platform != "win32":
             return
 
@@ -2418,13 +2788,27 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _sync_overlay_opacity_from_panel(self, value: int) -> None:
+        self.overlay_opacity_slider.blockSignals(True)
+        self.overlay_opacity_slider.setValue(value)
+        self.overlay_opacity_slider.blockSignals(False)
+        self.overlay_opacity_label.setText(f"{value}%")
+
+    def _sync_mode_from_overlay(self, mode: str) -> None:
+        index = 0 if mode == "session" else 1
+        if self.current_mode != mode:
+            self.mode_tabs.setCurrentIndex(index)
+
     def _switch_to_app_note(self, app_name: str) -> bool:
-        clean_name = app_name.strip() or "Unknown App"
-        if not self.store.note_exists("apps", clean_name):
+        return self._switch_to_project_context(app_name)
+
+    def _switch_to_project_context(self, project_name: str) -> bool:
+        clean_name = project_name.strip()
+        if not clean_name or not self.store.note_exists("project", clean_name):
             return False
-        if self.current_note_type == "apps" and self.current_note_name == clean_name:
+        if self.current_note_type == "project" and self.current_note_name == clean_name:
             return True
-        self._select_note("apps", clean_name)
+        self._select_note("project", clean_name)
         return True
 
     def _select_initial_note(self) -> None:
@@ -2445,10 +2829,10 @@ class MainWindow(QMainWindow):
         return True
 
     def _select_first_app_note(self) -> bool:
-        app_notes = self._visible_app_notes()
+        app_notes = self.store.project_contexts()
         if not app_notes:
             return False
-        self._select_note("apps", app_notes[0])
+        self._select_note("project", app_notes[0])
         return True
 
     def _select_first_section_note(self) -> bool:
@@ -2465,21 +2849,28 @@ class MainWindow(QMainWindow):
         if not self._note_allowed_in_current_context(note_type, note_name):
             return
 
+        previous_project = self._current_note_app_name()
+        next_project = self._project_for_note(note_type, note_name)
         self._commit_work_time()
+        if previous_project and previous_project != next_project:
+            self.store.end_context_session(previous_project)
+        if next_project:
+            self.store.start_context_session(next_project)
         self.current_note_type = note_type
         self.current_note_name = note_name
         if self.current_mode == "info":
             self._show_info_content()
         else:
             self.editor_controller.load_note(note_type, note_name, self.current_mode)
+            self.last_checkbox_done_count = self._editor_done_checkbox_count()
         self.store.add_recent(note_type, note_name)
         self.store.add_timeline_event("opened", note_type, note_name, self.current_mode)
         self.work_started_at = time.monotonic()
 
         readable_type = {
             "global": "Global Note",
-            "apps": "App Note",
-            "app_sub": "App Sub-Note",
+            "project": "Project Context",
+            "project_sub": "Project Sub-Note",
             "section_note": "Section Note",
         }.get(note_type, "Note")
         self.note_title_label.setText(self.store.display_name(note_type, note_name))
@@ -2491,21 +2882,25 @@ class MainWindow(QMainWindow):
 
         self._refresh_note_controls()
         self._show_recovery_if_needed()
+        self._refresh_context_resume_card()
         self._rebuild_recents()
 
     def _note_allowed_in_current_context(self, note_type: str, note_name: str) -> bool:
-        if note_type == "apps":
-            return note_name == self.current_detected_app
-        if note_type == "app_sub":
-            app_name, _ = self.store.decode_subnote_name(note_name)
-            return app_name == self.current_detected_app
         return True
+
+    def _project_for_note(self, note_type: str, note_name: str) -> str:
+        if note_type == "project":
+            return note_name
+        if note_type == "project_sub":
+            project_name, _ = self.store.decode_subnote_name(note_name)
+            return project_name
+        return ""
 
     def _readable_note_type(self) -> str:
         return {
             "global": "Global Note",
-            "apps": "App Note",
-            "app_sub": "App Sub-Note",
+            "project": "Project Context",
+            "project_sub": "Project Sub-Note",
             "section_note": "Section Note",
         }.get(self.current_note_type, "Note")
 
@@ -2525,12 +2920,14 @@ class MainWindow(QMainWindow):
         self.favorite_button.style().unpolish(self.favorite_button)
         self.favorite_button.style().polish(self.favorite_button)
 
-        self.favorite_button.setEnabled(self.current_note_type == "apps")
-        self.goal_label.setVisible(self.current_note_type in {"apps", "app_sub"})
-        self.goal_input.setVisible(self.current_note_type in {"apps", "app_sub"})
+        project_name = self._current_note_app_name()
+        self.favorite_button.setEnabled(self.current_note_type == "project")
+        self.goal_label.setVisible(bool(project_name))
+        self.goal_input.setVisible(bool(project_name))
 
         self.goal_input.blockSignals(True)
-        self.goal_input.setText(str(note.get("goal", "")))
+        project = self.store.get_note("project", project_name) if project_name else note
+        self.goal_input.setText(str(project.get("goal", "")))
         self.goal_input.blockSignals(False)
 
         color = str(note.get("color", "Blue"))
@@ -2540,9 +2937,8 @@ class MainWindow(QMainWindow):
         self.color_strip.setStyleSheet(f"background: {COLOR_HEX.get(color, COLOR_HEX['Blue'])}; border-radius: 3px;")
         editing_enabled = self.current_mode != "info"
         self.checkbox_button.setEnabled(editing_enabled)
-        self.toggle_checkbox_button.setEnabled(editing_enabled)
         self.pin_button.setEnabled(editing_enabled)
-        self.favorite_button.setEnabled(editing_enabled and self.current_note_type == "apps")
+        self.favorite_button.setEnabled(editing_enabled and self.current_note_type == "project")
         self.color_combo.setEnabled(editing_enabled)
         self.goal_input.setEnabled(editing_enabled)
         self._refresh_attachments()
@@ -2586,6 +2982,7 @@ class MainWindow(QMainWindow):
                 self.info_section_combo.hide()
                 self.editor.setReadOnly(False)
                 self.editor_controller.load_note(self.current_note_type, self.current_note_name, self.current_mode)
+                self.last_checkbox_done_count = self._editor_done_checkbox_count()
                 self.note_type_label.setText(
                     f"{self._readable_note_type()} - {self.current_mode.title()}"
                 )
@@ -2618,12 +3015,11 @@ class MainWindow(QMainWindow):
         self._rebuild_sidebar()
 
     def _toggle_favorite(self) -> None:
-        if self.current_note_type != "apps":
+        if self.current_note_type != "project":
             return
         note = self.store.get_note(self.current_note_type, self.current_note_name)
         favorite = not note.get("favorite")
-        self.store.set_note_meta("apps", self.current_note_name, "favorite", favorite)
-        self.store.add_timeline_event("favorited" if favorite else "unfavorited", "apps", self.current_note_name)
+        self.store.set_note_meta("project", self.current_note_name, "favorite", favorite)
         self._refresh_note_controls()
         self._rebuild_sidebar()
 
@@ -2635,28 +3031,32 @@ class MainWindow(QMainWindow):
         self._refresh_note_controls()
 
     def _save_goal(self) -> None:
-        if self.current_note_type not in {"apps", "app_sub"}:
+        project_name = self._current_note_app_name()
+        if not project_name:
             return
         goal = self.goal_input.text().strip()
-        self.store.set_note_meta(self.current_note_type, self.current_note_name, "goal", goal)
-        self.store.add_timeline_event("goal_updated", self.current_note_type, self.current_note_name, goal[:80])
+        self.store.set_project_goal(project_name, goal)
+        self._refresh_context_resume_card()
 
     def _insert_checkbox(self) -> None:
         if self.current_mode == "info":
             return
         self.editor.insert_checkbox()
-        self.store.add_timeline_event("checkbox_added", self.current_note_type, self.current_note_name, self.current_mode)
-
-    def _toggle_current_checkbox(self) -> None:
-        if self.current_mode == "info":
-            return
-        if self.editor.toggle_current_checkbox():
-            self.store.add_timeline_event("checkbox_toggled", self.current_note_type, self.current_note_name, self.current_mode)
-        self.editor.setFocus()
+        project_name = self._current_note_app_name()
+        if project_name:
+            self.store.add_timeline_event("task_created", "project", project_name, "Checkbox task added")
 
     def _on_checkbox_clicked(self) -> None:
         if self.current_mode != "info" and self.current_note_type and self.current_note_name:
-            self.store.add_timeline_event("checkbox_toggled", self.current_note_type, self.current_note_name, self.current_mode)
+            completed = self._editor_done_checkbox_count()
+            project_name = self._current_note_app_name()
+            if project_name and completed > self.last_checkbox_done_count:
+                self.store.add_timeline_event("task_completed", "project", project_name, "Checkbox task completed")
+            self.last_checkbox_done_count = completed
+
+    def _editor_done_checkbox_count(self) -> int:
+        pattern = re.compile(r"^\s*(?:[-*]\s+\[[xX]\]\s+|☑\s+)", re.MULTILINE)
+        return len(pattern.findall(self.editor.toPlainText()))
 
     def _show_recovery_if_needed(self) -> None:
         if not self.current_note_type or not self.current_note_name or self.current_mode != "session":
@@ -2665,7 +3065,7 @@ class MainWindow(QMainWindow):
         if not self.store.has_recoverable_session(self.current_note_type, self.current_note_name):
             self.recovery_banner.hide()
             return
-        unfinished = self.store.unfinished_session_tasks(self.current_note_type, self.current_note_name)
+        unfinished = self.store.recoverable_session_tasks(self.current_note_type, self.current_note_name)
         self.recovery_label.setText(f"Last Session: {unfinished} unfinished tasks found.")
         self.recovery_banner.show()
 
@@ -2680,7 +3080,120 @@ class MainWindow(QMainWindow):
 
     def _open_timeline(self) -> None:
         self._commit_work_time()
-        TimelineDialog(self.store, self).exec()
+        project_name = self._current_note_app_name() or self.current_matched_project
+        if project_name:
+            self._open_project_dashboard("Timeline", project_name)
+        else:
+            TimelineDialog(self.store, self).exec()
+
+    def _open_search(self) -> None:
+        project_name = self._current_note_app_name() or self.current_matched_project
+        dialog = SearchDialog(self.store, project_name, self)
+        dialog.note_requested.connect(self._select_search_result)
+        dialog.exec()
+        self._refresh_context_resume_card()
+
+    def _select_search_result(self, note_type: str, note_name: str) -> None:
+        if self.auto_context_check.isChecked():
+            self.auto_context_check.setChecked(False)
+        self._select_note(note_type, note_name)
+
+    def _open_project_dashboard(self, initial_tab: str = "Resume", project_name: str = "") -> None:
+        if not isinstance(initial_tab, str):
+            initial_tab = "Resume"
+        project_name = project_name or self._current_note_app_name() or self.current_matched_project
+        if not project_name:
+            projects = self.store.project_contexts()
+            project_name = projects[0] if projects else ""
+        if not project_name:
+            self._show_error("Create a Project Context first.")
+            return
+        dialog = ProjectDashboardDialog(self.store, project_name, initial_tab, self)
+        dialog.context_changed.connect(self._on_project_data_changed)
+        dialog.note_requested.connect(self._select_search_result)
+        dialog.edit_requested.connect(self._edit_project_context)
+        dialog.exec()
+        self._on_project_data_changed()
+
+    def _on_project_data_changed(self) -> None:
+        self._refresh_context_resume_card()
+        self._rebuild_sidebar()
+        if self.current_note_type and self.current_note_name and self.store.note_exists(self.current_note_type, self.current_note_name):
+            self._refresh_note_controls()
+
+    def _refresh_context_resume_card(self) -> None:
+        project_name = self._current_note_app_name()
+        if not project_name:
+            self.context_resume_card.hide()
+            return
+        summary = self.store.resume_context_summary(project_name)
+        project = self.store.get_note("project", project_name)
+        has_context = bool(
+            summary["previous_session_id"]
+            or summary["unfinished_tasks"]
+            or summary["last_files"]
+            or summary["last_searches"]
+            or summary["important_note"]
+            or summary["issues"]
+            or str(project.get("persistent_content", "")).strip()
+        )
+        dismissed = self.store.settings().get("dismissed_resume_contexts", {})
+        is_dismissed = (
+            isinstance(dismissed, dict)
+            and project_name in dismissed
+            and str(dismissed.get(project_name, "")) == str(summary["previous_session_id"])
+        )
+        if not has_context or is_dismissed:
+            self.context_resume_card.hide()
+            return
+        details = [f"Resume Context · {project_name}"]
+        if summary["last_active"]:
+            details.append(f"Last active {summary['last_active']}")
+        if summary["previous_session_duration"]:
+            details.append(f"Previous session {self.store.format_duration(summary['previous_session_duration'])}")
+        if summary["last_goal"]:
+            details.append(f"Goal: {summary['last_goal']}")
+        if summary["unfinished_tasks"]:
+            details.append(f"{len(summary['unfinished_tasks'])} unfinished task(s)")
+        if summary["last_files"]:
+            details.append(f"{len(summary['last_files'])} recent file(s)")
+        self.context_resume_label.setText("  ·  ".join(details))
+        self.context_resume_card.show()
+
+    def _resume_project_context(self) -> None:
+        project_name = self._current_note_app_name()
+        if not project_name:
+            return
+        summary = self.store.resume_context_summary(project_name)
+        self.store.start_context_session(project_name, resumed=True)
+        if self.store.has_recoverable_session("project", project_name):
+            self.store.resume_recovery("project", project_name)
+            if self.current_note_type == "project":
+                self.editor_controller.load_note("project", project_name, "session")
+        dismissed = self.store.settings().setdefault("dismissed_resume_contexts", {})
+        dismissed[project_name] = summary["previous_session_id"]
+        self.store.save()
+        self._refresh_context_resume_card()
+
+    def _open_resume_recent_files(self) -> None:
+        project_name = self._current_note_app_name()
+        if not project_name:
+            return
+        for item in self.store.resume_context_summary(project_name)["last_files"]:
+            path = str(item.get("path", ""))
+            if path and Path(path).exists():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+                self.store.record_recent_file(project_name, path, important=True)
+
+    def _dismiss_context_resume(self) -> None:
+        project_name = self._current_note_app_name()
+        if not project_name:
+            return
+        summary = self.store.resume_context_summary(project_name)
+        dismissed = self.store.settings().setdefault("dismissed_resume_contexts", {})
+        dismissed[project_name] = summary["previous_session_id"]
+        self.store.save()
+        self.context_resume_card.hide()
 
     def _open_hotkey_settings(self) -> None:
         overlay_was_visible = self.overlay_window is not None and self.overlay_window.isVisible()
@@ -2715,6 +3228,7 @@ class MainWindow(QMainWindow):
     def _after_note_saved(self) -> None:
         self._show_recovery_if_needed()
         self._update_time_label()
+        self._refresh_context_resume_card()
 
     def _commit_work_time(self) -> None:
         if not self.current_note_type or not self.current_note_name:
@@ -2724,6 +3238,9 @@ class MainWindow(QMainWindow):
         seconds = int(now - self.work_started_at)
         if seconds > 0:
             self.store.add_work_seconds(self.current_note_type, self.current_note_name, seconds)
+            project_name = self._current_note_app_name()
+            if project_name:
+                self.store.touch_context_session(project_name)
             self.work_started_at = now
             self._update_time_label()
 
@@ -2746,15 +3263,29 @@ class MainWindow(QMainWindow):
             self.overlay_window.save_now()
             self.overlay_window.close()
         self._commit_work_time()
-        self.hotkey.unregister()
+        project_name = self._current_note_app_name()
+        if project_name:
+            self.store.end_context_session(project_name)
+        self.hotkey.shutdown()
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
         super().closeEvent(event)
 
 
 def main() -> int:
+    configure_logging()
+    LOGGER.info("application_start version=%s", APP_VERSION)
+    set_windows_app_user_model_id()
+
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     app.setOrganizationName(APP_NAME)
+
+    icon_path = bundled_resource_path(APP_ICON_FILENAME)
+    if icon_path.is_file():
+        app.setWindowIcon(QIcon(str(icon_path)))
+
     app.setStyleSheet(APP_STYLE)
 
     window = MainWindow()

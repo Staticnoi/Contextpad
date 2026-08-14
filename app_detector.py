@@ -64,10 +64,22 @@ class ActiveAppDetector:
     def __init__(self) -> None:
         self.own_pid = os.getpid()
         self.last_external_app = "Unknown App"
+        self.last_external_context = {
+            "application": "Unknown App",
+            "executable": "",
+            "title": "",
+            "process_path": "",
+            "current_path": "",
+            "pid": 0,
+        }
 
     def active_app_name(self) -> str:
+        return str(self.active_window_context().get("application", "Unknown App"))
+
+    def active_window_context(self) -> dict[str, object]:
+        """Return structured foreground-window data for deterministic matching."""
         if sys.platform != "win32":
-            return "Unknown App"
+            return dict(self.last_external_context)
 
         try:
             import win32api
@@ -75,27 +87,36 @@ class ActiveAppDetector:
             import win32gui
             import win32process
         except ImportError:
-            return "Unknown App"
+            return dict(self.last_external_context)
 
         hwnd = win32gui.GetForegroundWindow()
         if not hwnd:
-            return "Unknown App"
+            return dict(self.last_external_context)
 
         title = win32gui.GetWindowText(hwnd).strip()
         if self._is_ignored_title(title):
-            return self.last_external_app
+            return dict(self.last_external_context)
 
         try:
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
         except Exception:
-            return self._name_from_title(title) or "Unknown App"
+            application = self._name_from_title(title) or "Unknown App"
+            return {
+                "application": application,
+                "executable": "",
+                "title": title,
+                "process_path": "",
+                "current_path": "",
+                "pid": 0,
+            }
 
         # When the user is typing in ContextPad, keep showing the last external
         # app instead of creating a note for ContextPad itself.
         if pid == self.own_pid:
-            return self.last_external_app
+            return dict(self.last_external_context)
 
         process_name = ""
+        process_path = ""
         handle = None
         try:
             access = win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ
@@ -113,9 +134,18 @@ class ActiveAppDetector:
 
         readable_name = self._readable_name(process_name, title)
         if self._is_ignored_app_name(readable_name):
-            return self.last_external_app
+            return dict(self.last_external_context)
         self.last_external_app = readable_name or "Unknown App"
-        return self.last_external_app
+        current_path = self._path_from_window_title(title, process_name)
+        self.last_external_context = {
+            "application": self.last_external_app,
+            "executable": process_name,
+            "title": title,
+            "process_path": process_path,
+            "current_path": current_path,
+            "pid": int(pid),
+        }
+        return dict(self.last_external_context)
 
     def active_browser_context_name(self) -> str:
         """Return a more specific browser context based on the foreground title."""
@@ -302,6 +332,24 @@ class ActiveAppDetector:
                 break
 
         return page[:56]
+
+    @staticmethod
+    def _path_from_window_title(title: str, process_name: str) -> str:
+        """Use a title path only when Windows exposes an unambiguous absolute path."""
+        candidates = [title.strip()]
+        for separator in (" - ", " | "):
+            if separator in title:
+                candidates.extend(part.strip() for part in title.split(separator))
+        for candidate in candidates:
+            if len(candidate) < 3 or candidate[1:3] != ":\\":
+                continue
+            try:
+                path = Path(candidate)
+                if path.exists():
+                    return str(path)
+            except OSError:
+                continue
+        return ""
 
     @staticmethod
     def _is_ignored_title(title: str) -> bool:
