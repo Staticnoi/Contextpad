@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -423,7 +424,18 @@ class ProjectDashboardDialog(QDialog):
 
     def _build_timeline_tab(self) -> QWidget:
         tab = QWidget(); layout = QVBoxLayout(tab)
-        self.timeline_tree = QTreeWidget(); self.timeline_tree.setHeaderLabels(["When", "Event", "Detail"]); layout.addWidget(self.timeline_tree, 1)
+        self.timeline_tree = QTreeWidget()
+        self.timeline_tree.setObjectName("timelineTree")
+        self.timeline_tree.setHeaderLabels(["When", "Event", "Detail"])
+        self.timeline_tree.setRootIsDecorated(False)
+        self.timeline_tree.setIndentation(0)
+        self.timeline_tree.setUniformRowHeights(True)
+        for column in range(3):
+            self.timeline_tree.header().setSectionResizeMode(
+                column,
+                QHeaderView.ResizeMode.Stretch,
+            )
+        layout.addWidget(self.timeline_tree, 1)
         actions = QHBoxLayout()
         for label, callback in (
             ("Open Associated File", self._timeline_open),
@@ -518,24 +530,59 @@ class ProjectDashboardDialog(QDialog):
             self.capture_list.addItem(item)
 
         self.timeline_tree.clear()
+        timeline_events = self.store.meaningful_timeline(self.project_name)
+        session_ids: list[str] = []
+        session_event_times: dict[str, list[str]] = {}
+        for event in timeline_events:
+            session_id = str(event.get("session_id", "")) or "outside-session"
+            timestamp = str(event.get("timestamp", ""))
+            session_event_times.setdefault(session_id, []).append(timestamp)
+            if session_id != "outside-session" and session_id not in session_ids:
+                session_ids.append(session_id)
+
+        session_numbers = {
+            session_id: index
+            for index, session_id in enumerate(session_ids, start=1)
+        }
+        session_details: dict[str, dict[str, Any]] = {}
+        for session in project.get("sessions", []):
+            if isinstance(session, dict) and session.get("id"):
+                session_details[str(session["id"])] = session
+        active_session = project.get("active_session")
+        if isinstance(active_session, dict) and active_session.get("id"):
+            session_details[str(active_session["id"])] = active_session
+
         date_nodes: dict[str, QTreeWidgetItem] = {}
         session_nodes: dict[tuple[str, str], QTreeWidgetItem] = {}
-        for event in reversed(self.store.meaningful_timeline(self.project_name)):
+        for event in reversed(timeline_events):
             timestamp = str(event.get("timestamp", ""))
             day = timestamp[:10] or "Unknown date"
             date_parent = date_nodes.get(day)
             if date_parent is None:
-                date_parent = QTreeWidgetItem([day, self.project_name, ""]); date_nodes[day] = date_parent; self.timeline_tree.addTopLevelItem(date_parent)
+                date_parent = QTreeWidgetItem([day, self.project_name, ""])
+                self._style_timeline_group(date_parent)
+                date_nodes[day] = date_parent
+                self.timeline_tree.addTopLevelItem(date_parent)
             session_id = str(event.get("session_id", "")) or "outside-session"
             session_key = (day, session_id)
             parent = session_nodes.get(session_key)
             if parent is None:
-                session_label = "Outside session" if session_id == "outside-session" else f"Session {session_id.rsplit('-', 1)[-1]}"
-                parent = QTreeWidgetItem(["", session_label, ""])
+                session_when, session_label, session_detail = self._timeline_session_summary(
+                    session_id,
+                    session_numbers,
+                    session_details,
+                    session_event_times,
+                )
+                parent = QTreeWidgetItem([session_when, session_label, session_detail])
+                self._style_timeline_group(parent)
                 session_nodes[session_key] = parent
                 date_parent.addChild(parent)
                 parent.setExpanded(True)
-            item = QTreeWidgetItem([timestamp[11:19], self.EVENT_LABELS.get(str(event.get("event", "")), str(event.get("event", ""))), str(event.get("detail", ""))])
+            item = QTreeWidgetItem([
+                timestamp[11:19],
+                self.EVENT_LABELS.get(str(event.get("event", "")), str(event.get("event", ""))),
+                str(event.get("detail", "")),
+            ])
             item.setData(0, Qt.ItemDataRole.UserRole, event)
             parent.addChild(item); date_parent.setExpanded(True)
 
@@ -564,6 +611,65 @@ class ProjectDashboardDialog(QDialog):
             item = QListWidgetItem(f"{candidate['title']}\nScore {candidate['score']}: {', '.join(candidate['reasons'])}")
             item.setData(Qt.ItemDataRole.UserRole, candidate)
             self.resurfacing_list.addItem(item)
+
+    @staticmethod
+    def _style_timeline_group(item: QTreeWidgetItem) -> None:
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+        for column in range(3):
+            font = item.font(column)
+            font.setBold(True)
+            item.setFont(column, font)
+
+    def _timeline_session_summary(
+        self,
+        session_id: str,
+        session_numbers: dict[str, int],
+        session_details: dict[str, dict[str, Any]],
+        session_event_times: dict[str, list[str]],
+    ) -> tuple[str, str, str]:
+        event_times = [
+            timestamp
+            for timestamp in session_event_times.get(session_id, [])
+            if len(timestamp) >= 16
+        ]
+        fallback_start = min(event_times) if event_times else ""
+        fallback_end = max(event_times) if event_times else ""
+
+        if session_id == "outside-session":
+            return (
+                self._timeline_time_range(fallback_start, fallback_end),
+                "Activity outside a session",
+                "",
+            )
+
+        details = session_details.get(session_id, {})
+        started_at = str(details.get("started_at", "")) or fallback_start
+        ended_at = str(details.get("ended_at", ""))
+        is_active = bool(details) and not ended_at
+        range_end = ended_at or ("Now" if is_active else fallback_end)
+        duration = "Active now" if is_active else self.store.format_duration(
+            int(details.get("duration_seconds", 0) or 0)
+        )
+        if not details:
+            duration = "Recorded activity"
+        return (
+            self._timeline_time_range(started_at, range_end),
+            f"Session {session_numbers.get(session_id, 1)}",
+            duration,
+        )
+
+    @staticmethod
+    def _timeline_time_range(started_at: str, ended_at: str) -> str:
+        def clock(value: str) -> str:
+            if value == "Now":
+                return value
+            return value[11:16] if len(value) >= 16 else value
+
+        start = clock(started_at)
+        end = clock(ended_at)
+        if start and end and start != end:
+            return f"{start}–{end}"
+        return start or end or "—"
 
     def _resume(self) -> None:
         self.store.start_context_session(self.project_name, resumed=True)

@@ -367,6 +367,12 @@ QTreeWidget::item {
     color: #9fb1c5;
 }
 
+QTreeWidget#timelineTree::item {
+    min-height: 26px;
+    padding: 4px 8px;
+    margin: 0;
+}
+
 QTreeWidget::item:hover:!selected {
     background: transparent;
     color: #edf3f8;
